@@ -1,6 +1,10 @@
 #!/usr/bin/env bun
 import { Database } from "bun:sqlite";
 import { Glob, $ } from "bun";
+import { accessSync, constants, existsSync } from "fs";
+import { mkdtemp } from "fs/promises";
+import { tmpdir } from "os";
+import { join, normalize } from "path";
 import { parseArgs } from "util";
 import * as sqliteVec from "sqlite-vec";
 import {
@@ -44,6 +48,7 @@ import {
   toVirtualPath,
   insertContent,
   insertDocument,
+  upsertDocumentSource,
   findActiveDocument,
   updateDocumentTitle,
   updateDocument,
@@ -333,6 +338,10 @@ function showStatus(): void {
 
       console.log(`  ${c.cyan}${col.name}${c.reset} ${c.dim}(qmd://${col.name}/)${c.reset}`);
       console.log(`    ${c.dim}Pattern:${c.reset}  ${col.glob_pattern}`);
+      const yamlColl = getCollectionFromYaml(col.name);
+      if (yamlColl?.plugin) {
+        console.log(`    ${c.dim}Plugin:${c.reset}   ${yamlColl.plugin}`);
+      }
       console.log(`    ${c.dim}Files:${c.reset}    ${col.active_count} (updated ${lastMod})`);
 
       if (contexts.length > 0) {
@@ -424,7 +433,7 @@ async function updateCollections(): Promise<void> {
       }
     }
 
-    await indexFiles(col.pwd, col.glob_pattern, col.name, true);
+    await indexFiles(col.pwd, col.glob_pattern, col.name, true, yamlCol?.plugin);
     console.log("");
   }
 
@@ -872,7 +881,7 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
   // Check if it's a comma-separated list or a glob pattern
   const isCommaSeparated = pattern.includes(',') && !pattern.includes('*') && !pattern.includes('?');
 
-  let files: { filepath: string; displayPath: string; bodyLength: number; collection?: string; path?: string }[];
+  let files: { filepath: string; displayPath: string; bodyLength: number; collection?: string; path?: string; sourceRef?: string | null }[];
 
   if (isCommaSeparated) {
     // Comma-separated list of files (can be virtual paths or relative paths)
@@ -891,9 +900,11 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
               'qmd://' || d.collection || '/' || d.path as virtual_path,
               LENGTH(content.doc) as body_length,
               d.collection,
-              d.path
+              d.path,
+              ds.source_ref as source_ref
             FROM documents d
             JOIN content ON content.hash = d.hash
+            LEFT JOIN document_sources ds ON ds.document_id = d.id
             WHERE d.collection = ? AND d.path = ? AND d.active = 1
           `).get(parsed.collectionName, parsed.path) as typeof doc;
         }
@@ -904,12 +915,14 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
             'qmd://' || d.collection || '/' || d.path as virtual_path,
             LENGTH(content.doc) as body_length,
             d.collection,
-            d.path
+            d.path,
+            ds.source_ref as source_ref
           FROM documents d
           JOIN content ON content.hash = d.hash
+          LEFT JOIN document_sources ds ON ds.document_id = d.id
           WHERE d.path = ? AND d.active = 1
           LIMIT 1
-        `).get(name) as { virtual_path: string; body_length: number; collection: string; path: string } | null;
+        `).get(name) as { virtual_path: string; body_length: number; collection: string; path: string; source_ref: string | null } | null;
 
         // Try suffix match
         if (!doc) {
@@ -918,12 +931,14 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
               'qmd://' || d.collection || '/' || d.path as virtual_path,
               LENGTH(content.doc) as body_length,
               d.collection,
-              d.path
+              d.path,
+              ds.source_ref as source_ref
             FROM documents d
             JOIN content ON content.hash = d.hash
+            LEFT JOIN document_sources ds ON ds.document_id = d.id
             WHERE d.path LIKE ? AND d.active = 1
             LIMIT 1
-          `).get(`%${name}`) as { virtual_path: string; body_length: number; collection: string; path: string } | null;
+          `).get(`%${name}`) as { virtual_path: string; body_length: number; collection: string; path: string; source_ref: string | null } | null;
         }
       }
 
@@ -933,7 +948,8 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
           displayPath: doc.virtual_path,
           bodyLength: doc.body_length,
           collection: doc.collection,
-          path: doc.path
+          path: doc.path,
+          sourceRef: doc.source_ref ?? null,
         });
       } else {
         console.error(`File not found: ${name}`);
@@ -954,7 +970,7 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
   }
 
   // Collect results for structured output
-  const results: { file: string; displayPath: string; title: string; body: string; context: string | null; skipped: boolean; skipReason?: string }[] = [];
+  const results: { file: string; displayPath: string; title: string; body: string; context: string | null; sourceRef?: string | null; skipped: boolean; skipReason?: string }[] = [];
 
   for (const file of files) {
     // Parse virtual path to get collection info if not already available
@@ -980,6 +996,7 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
         title: file.displayPath.split('/').pop() || file.displayPath,
         body: "",
         context,
+        sourceRef: file.sourceRef ?? null,
         skipped: true,
         skipReason: `File too large (${Math.round(file.bodyLength / 1024)}KB > ${Math.round(maxBytes / 1024)}KB). Use 'qmd get ${file.displayPath}' to retrieve.`,
       });
@@ -1015,6 +1032,7 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
       title: doc.title || file.displayPath.split('/').pop() || file.displayPath,
       body,
       context,
+      sourceRef: file.sourceRef ?? null,
       skipped: false,
     });
   }
@@ -1027,6 +1045,7 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
       file: r.displayPath,
       title: r.title,
       ...(r.context && { context: r.context }),
+      ...(r.sourceRef && { source: r.sourceRef }),
       ...(r.skipped ? { skipped: true, reason: r.skipReason } : { body: r.body }),
     }));
     console.log(JSON.stringify(output, null, 2));
@@ -1039,21 +1058,23 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
       }
       return str;
     };
-    console.log("file,title,context,skipped,body");
+    console.log("file,title,context,source,skipped,body");
     for (const r of results) {
-      console.log([r.displayPath, r.title, r.context, r.skipped ? "true" : "false", r.skipped ? r.skipReason : r.body].map(escapeField).join(","));
+      console.log([r.displayPath, r.title, r.context, r.sourceRef || "", r.skipped ? "true" : "false", r.skipped ? r.skipReason : r.body].map(escapeField).join(","));
     }
   } else if (format === "files") {
     for (const r of results) {
-      const ctx = r.context ? `,"${r.context.replace(/"/g, '""')}"` : "";
+      const context = escapeCSV(r.context || "");
+      const source = escapeCSV(r.sourceRef || "");
       const status = r.skipped ? "[SKIPPED]" : "";
-      console.log(`${r.displayPath}${ctx}${status ? `,${status}` : ""}`);
+      console.log(`${escapeCSV(r.displayPath)},${context},${source}${status ? `,${status}` : ""}`);
     }
   } else if (format === "md") {
     for (const r of results) {
       console.log(`## ${r.displayPath}\n`);
       if (r.title && r.title !== r.displayPath) console.log(`**Title:** ${r.title}\n`);
       if (r.context) console.log(`**Context:** ${r.context}\n`);
+      if (r.sourceRef) console.log(`**Source:** ${r.sourceRef}\n`);
       if (r.skipped) {
         console.log(`> ${r.skipReason}\n`);
       } else {
@@ -1070,6 +1091,7 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
       console.log(`    <file>${escapeXml(r.displayPath)}</file>`);
       console.log(`    <title>${escapeXml(r.title)}</title>`);
       if (r.context) console.log(`    <context>${escapeXml(r.context)}</context>`);
+      if (r.sourceRef) console.log(`    <source>${escapeXml(r.sourceRef)}</source>`);
       if (r.skipped) {
         console.log(`    <skipped>true</skipped>`);
         console.log(`    <reason>${escapeXml(r.skipReason || "")}</reason>`);
@@ -1260,6 +1282,10 @@ function collectionList(): void {
 
     console.log(`${c.cyan}${coll.name}${c.reset} ${c.dim}(qmd://${coll.name}/)${c.reset}`);
     console.log(`  ${c.dim}Pattern:${c.reset}  ${coll.glob_pattern}`);
+    const yamlColl = getCollectionFromYaml(coll.name);
+    if (yamlColl?.plugin) {
+      console.log(`  ${c.dim}Plugin:${c.reset}   ${yamlColl.plugin}`);
+    }
     console.log(`  ${c.dim}Files:${c.reset}    ${coll.active_count}`);
     console.log(`  ${c.dim}Updated:${c.reset}  ${timeAgo}`);
     console.log();
@@ -1268,7 +1294,7 @@ function collectionList(): void {
   closeDb();
 }
 
-async function collectionAdd(pwd: string, globPattern: string, name?: string): Promise<void> {
+async function collectionAdd(pwd: string, globPattern: string, name?: string, pluginName?: string): Promise<void> {
   // If name not provided, generate from pwd basename
   let collName = name;
   if (!collName) {
@@ -1296,13 +1322,19 @@ async function collectionAdd(pwd: string, globPattern: string, name?: string): P
     process.exit(1);
   }
 
+  if (pluginName && !resolvePluginExecutable(pluginName)) {
+    console.error(`${c.yellow}Plugin not found: qmd-plugin-${pluginName}${c.reset}`);
+    console.error("Install the plugin before adding this collection.");
+    process.exit(1);
+  }
+
   // Add to YAML config
   const { addCollection } = await import("./collections.js");
-  addCollection(collName, pwd, globPattern);
+  addCollection(collName, pwd, globPattern, pluginName);
 
   // Create the collection and index files
   console.log(`Creating collection '${collName}'...`);
-  await indexFiles(pwd, globPattern, collName);
+  await indexFiles(pwd, globPattern, collName, false, pluginName);
   console.log(`${c.green}✓${c.reset} Collection '${collName}' created successfully`);
 }
 
@@ -1351,7 +1383,238 @@ function collectionRename(oldName: string, newName: string): void {
   console.log(`  Virtual paths updated: ${c.cyan}qmd://${oldName}/${c.reset} → ${c.cyan}qmd://${newName}/${c.reset}`);
 }
 
-async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, collectionName?: string, suppressEmbedNotice: boolean = false): Promise<void> {
+type PluginManifestEntry = {
+  path?: string;
+  source_ref?: string;
+  sourceRef?: string;
+  title?: string;
+  modified_at?: string;
+  modifiedAt?: string;
+  source_meta?: string;
+  sourceMeta?: string;
+};
+
+type PluginManifestItem = {
+  path: string;
+  sourceRef: string;
+  title?: string;
+  modifiedAt?: string;
+  sourceMeta?: string | null;
+};
+
+function resolvePluginExecutable(pluginName: string): string | null {
+  if (!pluginName) return null;
+  if (pluginName.includes('/') && existsSync(pluginName)) {
+    try {
+      accessSync(pluginName, constants.X_OK);
+      return pluginName;
+    } catch {
+      return null;
+    }
+  }
+
+  const executable = `qmd-plugin-${pluginName}`;
+  const pathEntries = (process.env.PATH || '').split(':').filter(Boolean);
+  for (const entry of pathEntries) {
+    const candidate = join(entry, executable);
+    if (!existsSync(candidate)) continue;
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function isSafeRelativePath(candidate: string): boolean {
+  if (!candidate) return false;
+  const normalized = normalize(candidate).replace(/\\/g, '/');
+  if (normalized.startsWith('/') || normalized === '..' || normalized.startsWith('../')) return false;
+  return !normalized.split('/').includes('..');
+}
+
+async function readPluginManifest(manifestPath: string): Promise<PluginManifestItem[]> {
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Plugin manifest not found: ${manifestPath}`);
+  }
+
+  const content = await Bun.file(manifestPath).text();
+  const lines = content.split('\n').map(line => line.trim()).filter(Boolean);
+  const entries: PluginManifestItem[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line) as PluginManifestEntry;
+      const path = parsed.path?.trim();
+      const sourceRef = parsed.source_ref?.trim() || parsed.sourceRef?.trim();
+      const modifiedAt = parsed.modified_at?.trim() || parsed.modifiedAt?.trim();
+      const sourceMeta = parsed.source_meta ?? parsed.sourceMeta ?? null;
+
+      if (!path || !sourceRef) {
+        console.error(`${c.yellow}Skipping manifest entry ${i + 1}: missing path or source_ref${c.reset}`);
+        continue;
+      }
+      if (!isSafeRelativePath(path)) {
+        console.error(`${c.yellow}Skipping manifest entry ${i + 1}: invalid relative path '${path}'${c.reset}`);
+        continue;
+      }
+
+      entries.push({
+        path,
+        sourceRef,
+        title: parsed.title?.trim() || undefined,
+        modifiedAt,
+        sourceMeta,
+      });
+    } catch (error) {
+      console.error(`${c.yellow}Skipping manifest entry ${i + 1}: ${error}${c.reset}`);
+    }
+  }
+
+  return entries;
+}
+
+async function indexPluginCollection(
+  sourcePath: string,
+  collectionName: string,
+  pluginName: string,
+  suppressEmbedNotice: boolean
+): Promise<void> {
+  const db = getDb();
+  const now = new Date().toISOString();
+
+  const pluginPath = resolvePluginExecutable(pluginName);
+  if (!pluginPath) {
+    progress.clear();
+    closeDb();
+    throw new Error(`Plugin executable not found: qmd-plugin-${pluginName}`);
+  }
+
+  const pluginLabel = pluginName.split('/').pop() || pluginName;
+  const safeLabel = pluginLabel.replace(/[^a-z0-9_-]+/gi, '-') || 'plugin';
+  const tempDir = await mkdtemp(join(tmpdir(), `qmd-${safeLabel}-`));
+  const manifestPath = join(tempDir, 'manifest.jsonl');
+
+  console.log(`Collection: ${sourcePath} (${pluginName} plugin)`);
+  progress.indeterminate();
+
+  const proc = Bun.spawn([
+    pluginPath,
+    'export',
+    '--source',
+    sourcePath,
+    '--out',
+    tempDir,
+    '--manifest',
+    manifestPath,
+  ], {
+    stdout: 'inherit',
+    stderr: 'inherit',
+  });
+  const exitCode = await proc.exited;
+  progress.clear();
+
+  if (exitCode !== 0) {
+    closeDb();
+    await Bun.spawn(['trash', tempDir]).exited;
+    throw new Error(`Plugin export failed with exit code ${exitCode}`);
+  }
+
+  const manifestEntries = await readPluginManifest(manifestPath);
+  if (manifestEntries.length === 0) {
+    console.log('No plugin entries found to index.');
+    closeDb();
+    await Bun.spawn(['trash', tempDir]).exited;
+    return;
+  }
+
+  let indexed = 0, updated = 0, unchanged = 0, processed = 0;
+  const seenPaths = new Set<string>();
+  const startTime = Date.now();
+
+  for (const entry of manifestEntries) {
+    const relativePath = entry.path;
+    seenPaths.add(relativePath);
+
+    const filepath = getRealPath(resolve(tempDir, relativePath));
+    const content = await Bun.file(filepath).text();
+
+    if (!content.trim()) {
+      processed++;
+      continue;
+    }
+
+    const hash = await hashContent(content);
+    const title = entry.title || extractTitle(content, relativePath);
+    const modifiedAt = entry.modifiedAt || now;
+
+    const existing = findActiveDocument(db, collectionName, relativePath);
+
+    if (existing) {
+      if (existing.hash === hash) {
+        if (existing.title !== title) {
+          updateDocumentTitle(db, existing.id, title, modifiedAt);
+          updated++;
+        } else {
+          unchanged++;
+        }
+      } else {
+        insertContent(db, hash, content, now);
+        updateDocument(db, existing.id, title, hash, modifiedAt);
+        updated++;
+      }
+
+      upsertDocumentSource(db, existing.id, entry.sourceRef, entry.sourceMeta ?? null);
+    } else {
+      indexed++;
+      insertContent(db, hash, content, now);
+      insertDocument(db, collectionName, relativePath, title, hash, modifiedAt, modifiedAt);
+      const inserted = findActiveDocument(db, collectionName, relativePath);
+      if (inserted) {
+        upsertDocumentSource(db, inserted.id, entry.sourceRef, entry.sourceMeta ?? null);
+      }
+    }
+
+    processed++;
+    progress.set((processed / manifestEntries.length) * 100);
+    const elapsed = (Date.now() - startTime) / 1000;
+    const rate = processed / elapsed;
+    const remaining = (manifestEntries.length - processed) / (rate || 1);
+    const eta = processed > 2 ? ` ETA: ${formatETA(remaining)}` : '';
+    process.stderr.write(`\rIndexing: ${processed}/${manifestEntries.length}${eta}        `);
+  }
+
+  const allActive = getActiveDocumentPaths(db, collectionName);
+  let removed = 0;
+  for (const path of allActive) {
+    if (!seenPaths.has(path)) {
+      deactivateDocument(db, collectionName, path);
+      removed++;
+    }
+  }
+
+  const orphanedContent = cleanupOrphanedContent(db);
+  const needsEmbedding = getHashesNeedingEmbedding(db);
+
+  progress.clear();
+  console.log(`\nIndexed: ${indexed} new, ${updated} updated, ${unchanged} unchanged, ${removed} removed`);
+  if (orphanedContent > 0) {
+    console.log(`Cleaned up ${orphanedContent} orphaned content hash(es)`);
+  }
+
+  if (needsEmbedding > 0 && !suppressEmbedNotice) {
+    console.log(`\nRun 'qmd embed' to update embeddings (${needsEmbedding} unique hashes need vectors)`);
+  }
+
+  closeDb();
+  await Bun.spawn(['trash', tempDir]).exited;
+}
+
+async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, collectionName?: string, suppressEmbedNotice: boolean = false, pluginName?: string): Promise<void> {
   const db = getDb();
   const resolvedPwd = pwd || getPwd();
   const now = new Date().toISOString();
@@ -1363,6 +1626,11 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
   // Collection name must be provided (from YAML)
   if (!collectionName) {
     throw new Error("Collection name is required. Collections must be defined in ~/.config/qmd/index.yml");
+  }
+
+  if (pluginName) {
+    await indexPluginCollection(resolvedPwd, collectionName, pluginName, suppressEmbedNotice);
+    return;
   }
 
   console.log(`Collection: ${resolvedPwd} (${globPattern})`);
@@ -1790,13 +2058,69 @@ function addLineNumbers(text: string, startLine: number = 1): string {
   return lines.map((line, i) => `${startLine + i}: ${line}`).join('\n');
 }
 
-function outputResults(results: { file: string; displayPath: string; title: string; body: string; score: number; context?: string | null; chunkPos?: number; hash?: string; docid?: string }[], query: string, opts: OutputOptions): void {
+function outputResults(results: { file: string; displayPath: string; title: string; body: string; score: number; context?: string | null; chunkPos?: number; hash?: string; docid?: string; sourceRef?: string | null; collectionName?: string }[], query: string, opts: OutputOptions): void {
   const filtered = results.filter(r => r.score >= opts.minScore).slice(0, opts.limit);
 
   if (filtered.length === 0) {
     console.log("No results found above minimum score threshold.");
     return;
   }
+
+  const pluginPathCache = new Map<string, string | null>();
+  const sourceCache = new Map<string, { display: string; warning?: string }>();
+
+  const getSourceInfo = (row: { sourceRef?: string | null; collectionName?: string; displayPath: string }) => {
+    if (!row.sourceRef) return null;
+    const collectionName = row.collectionName || row.displayPath.split('/')[0] || "";
+    const collection = collectionName ? getCollectionFromYaml(collectionName) : null;
+    if (!collection?.plugin) {
+      return { display: row.sourceRef };
+    }
+
+    const pluginName = collection.plugin;
+    const cacheKey = `${pluginName}:${row.sourceRef}`;
+    const cached = sourceCache.get(cacheKey);
+    if (cached) return cached;
+
+    let pluginPath = pluginPathCache.get(pluginName);
+    if (pluginPath === undefined) {
+      pluginPath = resolvePluginExecutable(pluginName);
+      pluginPathCache.set(pluginName, pluginPath ?? null);
+    }
+
+    if (!pluginPath) {
+      const info = { display: row.sourceRef, warning: `Plugin '${pluginName}' not found` };
+      sourceCache.set(cacheKey, info);
+      return info;
+    }
+
+    const proc = Bun.spawnSync([
+      pluginPath,
+      'resolve',
+      '--source',
+      collection.path,
+      '--ref',
+      row.sourceRef,
+    ], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    if (proc.exitCode === 0) {
+      const output = proc.stdout.toString().trim();
+      const info = { display: output || row.sourceRef };
+      sourceCache.set(cacheKey, info);
+      return info;
+    }
+
+    const err = proc.stderr.toString().trim();
+    const info = {
+      display: row.sourceRef,
+      warning: err ? `Plugin '${pluginName}' failed to resolve source: ${err}` : `Plugin '${pluginName}' failed to resolve source`,
+    };
+    sourceCache.set(cacheKey, info);
+    return info;
+  };
 
   // Helper to create qmd:// URI from displayPath
   const toQmdPath = (displayPath: string) => `qmd://${displayPath}`;
@@ -1805,6 +2129,7 @@ function outputResults(results: { file: string; displayPath: string; title: stri
     // JSON output for LLM consumption
     const output = filtered.map(row => {
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
+      const sourceInfo = getSourceInfo(row);
       let body = opts.full ? row.body : undefined;
       let snippet = !opts.full ? extractSnippet(row.body, query, 300, row.chunkPos).snippet : undefined;
       if (opts.lineNumbers) {
@@ -1817,17 +2142,22 @@ function outputResults(results: { file: string; displayPath: string; title: stri
         file: toQmdPath(row.displayPath),
         title: row.title,
         ...(row.context && { context: row.context }),
+        ...(sourceInfo && { source: sourceInfo.display, source_warning: sourceInfo.warning }),
         ...(body && { body }),
         ...(snippet && { snippet }),
       };
     });
     console.log(JSON.stringify(output, null, 2));
   } else if (opts.format === "files") {
-    // Simple docid,score,filepath,context output
+    // Simple docid,score,filepath,context,source output
     for (const row of filtered) {
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
-      const ctx = row.context ? `,"${row.context.replace(/"/g, '""')}"` : "";
-      console.log(`#${docid},${row.score.toFixed(2)},${toQmdPath(row.displayPath)}${ctx}`);
+      const sourceInfo = getSourceInfo(row);
+      const file = escapeCSV(toQmdPath(row.displayPath));
+      const context = escapeCSV(row.context || "");
+      const sourceDisplay = sourceInfo?.warning ? `${sourceInfo.display} (${sourceInfo.warning})` : sourceInfo?.display || "";
+      const source = escapeCSV(sourceDisplay);
+      console.log(`#${docid},${row.score.toFixed(2)},${file},${context},${source}`);
     }
   } else if (opts.format === "cli") {
     for (let i = 0; i < filtered.length; i++) {
@@ -1835,6 +2165,7 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       if (!row) continue;
       const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos);
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
+      const sourceInfo = getSourceInfo(row);
 
       // Line 1: filepath with docid
       const path = toQmdPath(row.displayPath);
@@ -1853,6 +2184,11 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       // Line 3: Context (if available)
       if (row.context) {
         console.log(`${c.dim}Context: ${row.context}${c.reset}`);
+      }
+
+      if (sourceInfo) {
+        const warning = sourceInfo.warning ? ` ${c.dim}(${sourceInfo.warning})${c.reset}` : "";
+        console.log(`Source: ${sourceInfo.display}${warning}`);
       }
 
       // Line 4: Score
@@ -1874,37 +2210,44 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       if (!row) continue;
       const heading = row.title || row.displayPath;
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
+      const sourceInfo = getSourceInfo(row);
       let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos).snippet;
       if (opts.lineNumbers) {
         content = addLineNumbers(content);
       }
       const docidLine = docid ? `**docid:** \`#${docid}\`\n` : "";
       const contextLine = row.context ? `**context:** ${row.context}\n` : "";
-      console.log(`---\n# ${heading}\n${docidLine}${contextLine}\n${content}\n`);
+      const sourceLine = sourceInfo ? `**source:** ${sourceInfo.display}${sourceInfo.warning ? ` (${sourceInfo.warning})` : ""}\n` : "";
+      console.log(`---\n# ${heading}\n${docidLine}${contextLine}${sourceLine}\n${content}\n`);
     }
   } else if (opts.format === "xml") {
     for (const row of filtered) {
       const titleAttr = row.title ? ` title="${row.title.replace(/"/g, '&quot;')}"` : "";
       const contextAttr = row.context ? ` context="${row.context.replace(/"/g, '&quot;')}"` : "";
+      const sourceInfo = getSourceInfo(row);
+      const sourceAttr = sourceInfo ? ` source="${(sourceInfo.display || '').replace(/"/g, '&quot;')}"` : "";
+      const sourceWarningAttr = sourceInfo?.warning ? ` source_warning="${sourceInfo.warning.replace(/"/g, '&quot;')}"` : "";
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
       let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos).snippet;
       if (opts.lineNumbers) {
         content = addLineNumbers(content);
       }
-      console.log(`<file docid="#${docid}" name="${toQmdPath(row.displayPath)}"${titleAttr}${contextAttr}>\n${content}\n</file>\n`);
+      console.log(`<file docid="#${docid}" name="${toQmdPath(row.displayPath)}"${titleAttr}${contextAttr}${sourceAttr}${sourceWarningAttr}>\n${content}\n</file>\n`);
     }
   } else {
     // CSV format
-    console.log("docid,score,file,title,context,line,snippet");
+    console.log("docid,score,file,title,context,source,line,snippet");
     for (const row of filtered) {
       const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos);
+      const sourceInfo = getSourceInfo(row);
       let content = opts.full ? row.body : snippet;
       if (opts.lineNumbers) {
         content = addLineNumbers(content, line);
       }
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
       const snippetText = content || "";
-      console.log(`#${docid},${row.score.toFixed(4)},${escapeCSV(toQmdPath(row.displayPath))},${escapeCSV(row.title || "")},${escapeCSV(row.context || "")},${line},${escapeCSV(snippetText)}`);
+      const sourceDisplay = sourceInfo?.warning ? `${sourceInfo.display} (${sourceInfo.warning})` : sourceInfo?.display || "";
+      console.log(`#${docid},${row.score.toFixed(4)},${escapeCSV(toQmdPath(row.displayPath))},${escapeCSV(row.title || "")},${escapeCSV(row.context || "")},${escapeCSV(sourceDisplay)},${line},${escapeCSV(snippetText)}`);
     }
   }
 }
@@ -1937,6 +2280,8 @@ function search(query: string, opts: OutputOptions): void {
     body: r.body || "",
     score: r.score,
     context: getContextForFile(db, r.filepath),
+    sourceRef: r.sourceRef ?? null,
+    collectionName: r.collectionName,
     hash: r.hash,
     docid: r.docid,
   }));
@@ -1992,7 +2337,7 @@ async function vectorSearch(query: string, opts: OutputOptions, model: string = 
 
   // Collect results from all query variations
   const perQueryLimit = opts.all ? 500 : 20;
-  const allResults = new Map<string, { file: string; displayPath: string; title: string; body: string; score: number; hash: string }>();
+  const allResults = new Map<string, { file: string; displayPath: string; title: string; body: string; score: number; hash: string; sourceRef: string | null; collectionName: string }>();
 
   // IMPORTANT: Run vector searches sequentially, not with Promise.all.
   // node-llama-cpp's embedding context hangs when multiple concurrent embed() calls
@@ -2003,7 +2348,7 @@ async function vectorSearch(query: string, opts: OutputOptions, model: string = 
     for (const r of vecResults) {
       const existing = allResults.get(r.filepath);
       if (!existing || r.score > existing.score) {
-        allResults.set(r.filepath, { file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score, hash: r.hash });
+        allResults.set(r.filepath, { file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score, hash: r.hash, sourceRef: r.sourceRef ?? null, collectionName: r.collectionName });
       }
     }
   }
@@ -2012,7 +2357,7 @@ async function vectorSearch(query: string, opts: OutputOptions, model: string = 
   const results = Array.from(allResults.values())
     .sort((a, b) => b.score - a.score)
     .slice(0, opts.limit)
-    .map(r => ({ ...r, context: getContextForFile(db, r.file) }));
+    .map(r => ({ ...r, context: getContextForFile(db, r.file), sourceRef: r.sourceRef, collectionName: r.collectionName }));
 
   closeDb();
 
@@ -2131,6 +2476,8 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
 
   // Map to store hash by filepath for final results
   const hashMap = new Map<string, string>();
+  const sourceRefMap = new Map<string, string | null>();
+  const collectionMap = new Map<string, string>();
 
   // Run all searches concurrently (FTS + Vector)
   const searchPromises: Promise<void>[] = [];
@@ -2144,6 +2491,8 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
         for (const r of ftsResults) {
           // Mutex for hashMap is not strictly needed as it's just adding values
           hashMap.set(r.filepath, r.hash);
+          sourceRefMap.set(r.filepath, r.sourceRef ?? null);
+          collectionMap.set(r.filepath, r.collectionName);
         }
         rankedLists.push(ftsResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
       }
@@ -2157,7 +2506,11 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
       searchPromises.push((async () => {
         const vecResults = await searchVec(db, q, embedModel, 20, (collectionName || "") as any);
         if (vecResults.length > 0) {
-          for (const r of vecResults) hashMap.set(r.filepath, r.hash);
+          for (const r of vecResults) {
+            hashMap.set(r.filepath, r.hash);
+            sourceRefMap.set(r.filepath, r.sourceRef ?? null);
+            collectionMap.set(r.filepath, r.collectionName);
+          }
           rankedLists.push(vecResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
         }
       })());
@@ -2256,6 +2609,8 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
       chunkPos,
       score: blendedScore,
       context: getContextForFile(db, file),
+      sourceRef: sourceRefMap.get(file) ?? null,
+      collectionName: collectionMap.get(file) || "",
       hash: hashMap.get(file) || "",
     };
   }).sort((a, b) => b.score - a.score);
@@ -2299,6 +2654,7 @@ function parseCLI() {
       // Collection options
       name: { type: "string" },  // collection name
       mask: { type: "string" },  // glob pattern
+      plugin: { type: "string" },  // plugin name for non-file sources
       // Embed options
       force: { type: "boolean", short: "f" },
       // Update options
@@ -2353,7 +2709,7 @@ function parseCLI() {
 
 function showHelp(): void {
   console.log("Usage:");
-  console.log("  qmd collection add [path] --name <name> --mask <pattern>  - Create/index collection");
+  console.log("  qmd collection add [path] --name <name> --mask <pattern> [--plugin <name>]  - Create/index collection");
   console.log("  qmd collection list           - List all collections with details");
   console.log("  qmd collection remove <name>  - Remove a collection by name");
   console.log("  qmd collection rename <old> <new>  - Rename a collection");
@@ -2381,7 +2737,7 @@ function showHelp(): void {
   console.log("  --min-score <num>          - Minimum similarity score");
   console.log("  --full                     - Output full document instead of snippet");
   console.log("  --line-numbers             - Add line numbers to output");
-  console.log("  --files                    - Output docid,score,filepath,context (default: 20 results)");
+  console.log("  --files                    - Output docid,score,filepath,context,source (default: 20 results)");
   console.log("  --json                     - JSON output with snippets (default: 20 results)");
   console.log("  --csv                      - CSV output with snippets");
   console.log("  --md                       - Markdown output");
@@ -2535,8 +2891,9 @@ if (import.meta.main) {
           const resolvedPwd = pwd === '.' ? getPwd() : getRealPath(resolve(pwd));
           const globPattern = cli.values.mask as string || DEFAULT_GLOB;
           const name = cli.values.name as string | undefined;
+          const pluginName = cli.values.plugin as string | undefined;
 
-          await collectionAdd(resolvedPwd, globPattern, name);
+          await collectionAdd(resolvedPwd, globPattern, name, pluginName);
           break;
         }
 

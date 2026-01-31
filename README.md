@@ -248,6 +248,18 @@ qmd ls notes
 qmd ls notes/subfolder
 ```
 
+### Plugins (Non-file Sources)
+
+Plugins allow QMD to ingest data from non-file sources like SQLite databases or PDFs.
+Plugins are executables named `qmd-plugin-<name>` that implement `export` and `resolve`.
+
+```sh
+# Ingest Apple Notes using a plugin
+qmd collection add ~/Library/Group\ Containers/group.com.apple.notes/NoteStore.sqlite \
+  --name apple-notes \
+  --plugin apple-notes
+```
+
 ### Generate Vector Embeddings
 
 ```sh
@@ -317,7 +329,7 @@ qmd query "user authentication"
 --index <name>     # Use named index
 
 # Output formats (for search and multi-get)
---files            # Output: docid,score,filepath,context
+--files            # Output: docid,score,filepath,context,source
 --json             # JSON output with snippets
 --csv              # CSV output
 --md               # Markdown output

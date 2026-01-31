@@ -29,6 +29,8 @@ export interface Collection {
   pattern: string;        // Glob pattern (e.g., "**/*.md")
   context?: ContextMap;   // Optional context definitions
   update?: string;        // Optional bash command to run during qmd update
+  plugin?: string;        // Optional plugin name for non-file sources
+  plugin_args?: Record<string, string>; // Optional plugin configuration
 }
 
 /**
@@ -151,7 +153,9 @@ export function listCollections(): NamedCollection[] {
 export function addCollection(
   name: string,
   path: string,
-  pattern: string = "**/*.md"
+  pattern: string = "**/*.md",
+  plugin?: string,
+  pluginArgs?: Record<string, string>
 ): void {
   const config = loadConfig();
 
@@ -159,6 +163,8 @@ export function addCollection(
     path,
     pattern,
     context: config.collections[name]?.context, // Preserve existing context
+    plugin: plugin ?? config.collections[name]?.plugin,
+    plugin_args: pluginArgs ?? config.collections[name]?.plugin_args,
   };
 
   saveConfig(config);

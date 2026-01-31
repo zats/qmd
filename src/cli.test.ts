@@ -802,7 +802,7 @@ describe("search output formats", () => {
     const { stdout, exitCode } = await runQmd(["search", "test", "--files", "-n", "1"], { dbPath: localDbPath, configDir: localConfigDir });
     expect(exitCode).toBe(0);
 
-    // Format: #docid,score,qmd://collection/path,"context"
+    // Format: #docid,score,qmd://collection/path,context,source
     expect(stdout).toMatch(new RegExp(`^#[a-f0-9]{6},[\\d.]+,qmd://${collName}/`, "m"));
     expect(stdout).toContain("Test fixtures for QMD");
     // Ensure no full filesystem paths
@@ -815,7 +815,7 @@ describe("search output formats", () => {
     expect(exitCode).toBe(0);
 
     // Header should include context
-    expect(stdout).toMatch(/^docid,score,file,title,context,line,snippet$/m);
+    expect(stdout).toMatch(/^docid,score,file,title,context,source,line,snippet$/m);
     // Data rows should have qmd:// paths and context
     expect(stdout).toMatch(new RegExp(`#[a-f0-9]{6},[\\d.]+,qmd://${collName}/`));
     expect(stdout).toContain("Test fixtures for QMD");

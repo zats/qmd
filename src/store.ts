@@ -142,9 +142,15 @@ export function resolve(...paths: string[]): string {
   if (paths.length === 0) {
     throw new Error("resolve: at least one path segment is required");
   }
+
+  const expandHomePath = (input: string): string => {
+    if (input === '~') return homedir();
+    if (input.startsWith('~/')) return `${homedir()}/${input.slice(2)}`;
+    return input;
+  };
   
   // Normalize all paths to use forward slashes
-  const normalizedPaths = paths.map(normalizePathSeparators);
+  const normalizedPaths = paths.map(p => normalizePathSeparators(expandHomePath(p)));
   
   let result = '';
   let windowsDrive = '';
@@ -486,6 +492,16 @@ function initializeDatabase(db: Database): void {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(hash)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path, active)`);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS document_sources (
+      document_id INTEGER PRIMARY KEY,
+      source_ref TEXT NOT NULL,
+      source_meta TEXT,
+      FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+    )
+  `);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_document_sources_ref ON document_sources(source_ref)`);
+
   // Cache table for LLM API calls
   db.exec(`
     CREATE TABLE IF NOT EXISTS llm_cache (
@@ -632,12 +648,13 @@ export type Store = {
 
   // Fuzzy matching and docid lookup
   findSimilarFiles: (query: string, maxDistance?: number, limit?: number) => string[];
-  matchFilesByGlob: (pattern: string) => { filepath: string; displayPath: string; bodyLength: number }[];
+  matchFilesByGlob: (pattern: string) => { filepath: string; displayPath: string; bodyLength: number; sourceRef: string | null }[];
   findDocumentByDocid: (docid: string) => { filepath: string; hash: string } | null;
 
   // Document indexing operations
   insertContent: (hash: string, content: string, createdAt: string) => void;
   insertDocument: (collectionName: string, path: string, title: string, hash: string, createdAt: string, modifiedAt: string) => void;
+  upsertDocumentSource: (documentId: number, sourceRef: string, sourceMeta?: string | null) => void;
   findActiveDocument: (collectionName: string, path: string) => { id: number; hash: string; title: string } | null;
   updateDocumentTitle: (documentId: number, title: string, modifiedAt: string) => void;
   updateDocument: (documentId: number, title: string, hash: string, modifiedAt: string) => void;
@@ -721,6 +738,7 @@ export function createStore(dbPath?: string): Store {
     // Document indexing operations
     insertContent: (hash: string, content: string, createdAt: string) => insertContent(db, hash, content, createdAt),
     insertDocument: (collectionName: string, path: string, title: string, hash: string, createdAt: string, modifiedAt: string) => insertDocument(db, collectionName, path, title, hash, createdAt, modifiedAt),
+    upsertDocumentSource: (documentId: number, sourceRef: string, sourceMeta?: string | null) => upsertDocumentSource(db, documentId, sourceRef, sourceMeta),
     findActiveDocument: (collectionName: string, path: string) => findActiveDocument(db, collectionName, path),
     updateDocumentTitle: (documentId: number, title: string, modifiedAt: string) => updateDocumentTitle(db, documentId, title, modifiedAt),
     updateDocument: (documentId: number, title: string, hash: string, modifiedAt: string) => updateDocument(db, documentId, title, hash, modifiedAt),
@@ -747,6 +765,7 @@ export type DocumentResult = {
   displayPath: string;        // Short display path (e.g., "docs/readme.md")
   title: string;              // Document title (from first heading or filename)
   context: string | null;     // Folder context description if configured
+  sourceRef: string | null;    // Plugin source reference (if provided)
   hash: string;               // Content hash for caching/change detection
   docid: string;              // Short docid (first 6 chars of hash) for quick reference
   collectionName: string;     // Parent collection name
@@ -857,7 +876,7 @@ export type MultiGetResult = {
   doc: DocumentResult;
   skipped: false;
 } | {
-  doc: Pick<DocumentResult, "filepath" | "displayPath">;
+  doc: Pick<DocumentResult, "filepath" | "displayPath" | "sourceRef">;
   skipped: true;
   skipReason: string;
 };
@@ -1098,6 +1117,21 @@ export function insertDocument(
     INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
     VALUES (?, ?, ?, ?, ?, ?, 1)
   `).run(collectionName, path, title, hash, createdAt, modifiedAt);
+}
+
+/**
+ * Insert or update a plugin source reference for a document.
+ */
+export function upsertDocumentSource(
+  db: Database,
+  documentId: number,
+  sourceRef: string,
+  sourceMeta?: string | null
+): void {
+  db.prepare(`
+    INSERT OR REPLACE INTO document_sources (document_id, source_ref, source_meta)
+    VALUES (?, ?, ?)
+  `).run(documentId, sourceRef, sourceMeta ?? null);
 }
 
 /**
@@ -1410,17 +1444,19 @@ export function findSimilarFiles(db: Database, query: string, maxDistance: numbe
   return scored.map(f => f.path);
 }
 
-export function matchFilesByGlob(db: Database, pattern: string): { filepath: string; displayPath: string; bodyLength: number }[] {
+export function matchFilesByGlob(db: Database, pattern: string): { filepath: string; displayPath: string; bodyLength: number; sourceRef: string | null }[] {
   const allFiles = db.prepare(`
     SELECT
       'qmd://' || d.collection || '/' || d.path as virtual_path,
       LENGTH(content.doc) as body_length,
       d.path,
-      d.collection
+      d.collection,
+      ds.source_ref as source_ref
     FROM documents d
     JOIN content ON content.hash = d.hash
+    LEFT JOIN document_sources ds ON ds.document_id = d.id
     WHERE d.active = 1
-  `).all() as { virtual_path: string; body_length: number; path: string; collection: string }[];
+  `).all() as { virtual_path: string; body_length: number; path: string; collection: string; source_ref: string | null }[];
 
   const glob = new Glob(pattern);
   return allFiles
@@ -1428,7 +1464,8 @@ export function matchFilesByGlob(db: Database, pattern: string): { filepath: str
     .map(f => ({
       filepath: f.virtual_path,  // Virtual path for precise lookup
       displayPath: f.path,        // Relative path for display
-      bodyLength: f.body_length
+      bodyLength: f.body_length,
+      sourceRef: f.source_ref ?? null,
     }));
 }
 
@@ -1853,10 +1890,12 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       d.title,
       content.doc as body,
       d.hash,
+      ds.source_ref as source_ref,
       bm25(documents_fts, 10.0, 1.0) as bm25_score
     FROM documents_fts f
     JOIN documents d ON d.id = f.rowid
     JOIN content ON content.hash = d.hash
+    LEFT JOIN document_sources ds ON ds.document_id = d.id
     WHERE documents_fts MATCH ? AND d.active = 1
   `;
   const params: (string | number)[] = [ftsQuery];
@@ -1873,7 +1912,7 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   sql += ` ORDER BY bm25_score ASC LIMIT ?`;
   params.push(limit);
 
-  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number }[];
+  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; source_ref: string | null; bm25_score: number }[];
   return rows.map(row => {
     const collectionName = row.filepath.split('//')[1]?.split('/')[0] || "";
     // Convert bm25 (lower is better) into a stable (0..1] score where higher is better.
@@ -1883,6 +1922,7 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       filepath: row.filepath,
       displayPath: row.display_path,
       title: row.title,
+      sourceRef: row.source_ref ?? null,
       hash: row.hash,
       docid: getDocid(row.hash),
       collectionName,
@@ -1935,10 +1975,12 @@ export async function searchVec(db: Database, query: string, model: string, limi
       'qmd://' || d.collection || '/' || d.path as filepath,
       d.collection || '/' || d.path as display_path,
       d.title,
-      content.doc as body
+      content.doc as body,
+      ds.source_ref as source_ref
     FROM content_vectors cv
     JOIN documents d ON d.hash = cv.hash AND d.active = 1
     JOIN content ON content.hash = d.hash
+    LEFT JOIN document_sources ds ON ds.document_id = d.id
     WHERE cv.hash || '_' || cv.seq IN (${placeholders})
   `;
   const params: string[] = [...hashSeqs];
@@ -1950,7 +1992,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
 
   const docRows = db.prepare(docSql).all(...params) as {
     hash_seq: string; hash: string; pos: number; filepath: string;
-    display_path: string; title: string; body: string;
+    display_path: string; title: string; body: string; source_ref: string | null;
   }[];
 
   // Combine with distances and dedupe by filepath
@@ -1972,6 +2014,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
         filepath: row.filepath,
         displayPath: row.display_path,
         title: row.title,
+        sourceRef: row.source_ref ?? null,
         hash: row.hash,
         docid: getDocid(row.hash),
         collectionName,
@@ -2170,6 +2213,7 @@ type DbDocRow = {
   path: string;
   modified_at: string;
   body_length: number;
+  source_ref: string | null;
   body?: string;
 };
 
@@ -2215,7 +2259,8 @@ export function findDocument(db: Database, filename: string, options: { includeB
     d.hash,
     d.collection,
     d.modified_at,
-    LENGTH(content.doc) as body_length
+    LENGTH(content.doc) as body_length,
+    ds.source_ref as source_ref
     ${bodyCol}
   `;
 
@@ -2224,6 +2269,7 @@ export function findDocument(db: Database, filename: string, options: { includeB
     SELECT ${selectCols}
     FROM documents d
     JOIN content ON content.hash = d.hash
+    LEFT JOIN document_sources ds ON ds.document_id = d.id
     WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1
   `).get(filepath) as DbDocRow | null;
 
@@ -2233,6 +2279,7 @@ export function findDocument(db: Database, filename: string, options: { includeB
       SELECT ${selectCols}
       FROM documents d
       JOIN content ON content.hash = d.hash
+      LEFT JOIN document_sources ds ON ds.document_id = d.id
       WHERE 'qmd://' || d.collection || '/' || d.path LIKE ? AND d.active = 1
       LIMIT 1
     `).get(`%${filepath}`) as DbDocRow | null;
@@ -2258,6 +2305,7 @@ export function findDocument(db: Database, filename: string, options: { includeB
           SELECT ${selectCols}
           FROM documents d
           JOIN content ON content.hash = d.hash
+          LEFT JOIN document_sources ds ON ds.document_id = d.id
           WHERE d.collection = ? AND d.path = ? AND d.active = 1
         `).get(coll.name, relativePath) as DbDocRow | null;
         if (doc) break;
@@ -2279,6 +2327,7 @@ export function findDocument(db: Database, filename: string, options: { includeB
     displayPath: doc.display_path,
     title: doc.title,
     context,
+    sourceRef: doc.source_ref ?? null,
     hash: doc.hash,
     docid: getDocid(doc.hash),
     collectionName: doc.collection,
@@ -2359,7 +2408,8 @@ export function findDocuments(
     d.hash,
     d.collection,
     d.modified_at,
-    LENGTH(content.doc) as body_length
+    LENGTH(content.doc) as body_length,
+    ds.source_ref as source_ref
     ${bodyCol}
   `;
 
@@ -2373,6 +2423,7 @@ export function findDocuments(
         SELECT ${selectCols}
         FROM documents d
         JOIN content ON content.hash = d.hash
+        LEFT JOIN document_sources ds ON ds.document_id = d.id
         WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1
       `).get(name) as DbDocRow | null;
       if (!doc) {
@@ -2380,6 +2431,7 @@ export function findDocuments(
           SELECT ${selectCols}
           FROM documents d
           JOIN content ON content.hash = d.hash
+          LEFT JOIN document_sources ds ON ds.document_id = d.id
           WHERE 'qmd://' || d.collection || '/' || d.path LIKE ? AND d.active = 1
           LIMIT 1
         `).get(`%${name}`) as DbDocRow | null;
@@ -2408,6 +2460,7 @@ export function findDocuments(
       SELECT ${selectCols}
       FROM documents d
       JOIN content ON content.hash = d.hash
+      LEFT JOIN document_sources ds ON ds.document_id = d.id
       WHERE 'qmd://' || d.collection || '/' || d.path IN (${placeholders}) AND d.active = 1
     `).all(...virtualPaths) as DbDocRow[];
   }
@@ -2421,7 +2474,7 @@ export function findDocuments(
 
     if (row.body_length > maxBytes) {
       results.push({
-        doc: { filepath: virtualPath, displayPath: row.display_path },
+        doc: { filepath: virtualPath, displayPath: row.display_path, sourceRef: row.source_ref ?? null },
         skipped: true,
         skipReason: `File too large (${Math.round(row.body_length / 1024)}KB > ${Math.round(maxBytes / 1024)}KB)`,
       });
@@ -2434,6 +2487,7 @@ export function findDocuments(
         displayPath: row.display_path,
         title: row.title || row.display_path.split('/').pop() || row.display_path,
         context,
+        sourceRef: row.source_ref ?? null,
         hash: row.hash,
         docid: getDocid(row.hash),
         collectionName: row.collection,

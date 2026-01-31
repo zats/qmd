@@ -31,3 +31,10 @@ collections:
     pattern: "**/*.md"
     context:
       "/": "Thematic collections of important concepts and discussions"
+
+  apple-notes:
+    path: ~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite
+    pattern: "**/*.md"
+    plugin: apple-notes
+    context:
+      "/": "Apple Notes database"

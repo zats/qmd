@@ -32,6 +32,7 @@ type SearchResultItem = {
   title: string;
   score: number;
   context: string | null;
+  source?: string | null;
   snippet: string;
 };
 
@@ -281,6 +282,7 @@ You can also access documents directly via the \`qmd://\` URI scheme:
             title: r.title,
             score: Math.round(r.score * 100) / 100,
             context: store.getContextForFile(r.filepath),
+            source: r.sourceRef ?? null,
             snippet: addLineNumbers(snippet, line),  // Default to line numbers
           };
         });
@@ -321,14 +323,14 @@ You can also access documents directly via the \`qmd://\` URI scheme:
       const queries = await store.expandQuery(query, DEFAULT_QUERY_MODEL);
 
       // Collect results (filter by collection after search)
-      const allResults = new Map<string, { file: string; displayPath: string; title: string; body: string; score: number; docid: string }>();
+      const allResults = new Map<string, { file: string; displayPath: string; title: string; body: string; score: number; docid: string; sourceRef: string | null }>();
       for (const q of queries) {
         const vecResults = await store.searchVec(q, DEFAULT_EMBED_MODEL, limit || 10)
           .then(results => results.filter(r => !collection || r.collectionName === collection));
         for (const r of vecResults) {
           const existing = allResults.get(r.filepath);
           if (!existing || r.score > existing.score) {
-            allResults.set(r.filepath, { file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score, docid: r.docid });
+            allResults.set(r.filepath, { file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score, docid: r.docid, sourceRef: r.sourceRef ?? null });
           }
         }
       }
@@ -345,6 +347,7 @@ You can also access documents directly via the \`qmd://\` URI scheme:
             title: r.title,
             score: Math.round(r.score * 100) / 100,
             context: store.getContextForFile(r.file),
+            source: r.sourceRef ?? null,
             snippet: addLineNumbers(snippet, line),  // Default to line numbers
           };
         });
@@ -379,20 +382,27 @@ You can also access documents directly via the \`qmd://\` URI scheme:
       // Collect ranked lists (filter by collection after search)
       const rankedLists: RankedResult[][] = [];
       const docidMap = new Map<string, string>(); // filepath -> docid
+      const sourceMap = new Map<string, string | null>();
       const hasVectors = !!store.db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
 
       for (const q of queries) {
         const ftsResults = store.searchFTS(q, 20)
           .filter(r => !collection || r.collectionName === collection);
         if (ftsResults.length > 0) {
-          for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
+          for (const r of ftsResults) {
+            docidMap.set(r.filepath, r.docid);
+            sourceMap.set(r.filepath, r.sourceRef ?? null);
+          }
           rankedLists.push(ftsResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
         }
         if (hasVectors) {
           const vecResults = await store.searchVec(q, DEFAULT_EMBED_MODEL, 20)
             .then(results => results.filter(r => !collection || r.collectionName === collection));
           if (vecResults.length > 0) {
-            for (const r of vecResults) docidMap.set(r.filepath, r.docid);
+            for (const r of vecResults) {
+              docidMap.set(r.filepath, r.docid);
+              sourceMap.set(r.filepath, r.sourceRef ?? null);
+            }
             rankedLists.push(vecResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
           }
         }
@@ -430,6 +440,7 @@ You can also access documents directly via the \`qmd://\` URI scheme:
           title: candidate?.title || "",
           score: Math.round(blendedScore * 100) / 100,
           context: store.getContextForFile(r.file),
+          source: sourceMap.get(r.file) ?? null,
           snippet: addLineNumbers(snippet, line),  // Default to line numbers
         };
       }).filter(r => r.score >= (minScore || 0)).slice(0, limit || 10);
